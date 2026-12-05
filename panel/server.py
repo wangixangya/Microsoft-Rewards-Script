@@ -2978,6 +2978,48 @@ def _rotate_runlog(max_bytes=20 * 1024 * 1024, keep_lines=50000):
         log("[collector] runlog 裁剪失败", e)
 
 
+def zombie_reaper_loop():
+    """收割长期僵尸进程，防止 PID 表被 <defunct> 占满。
+
+    容器内本进程是 PID 1，任何孤儿（典型来源：node 侧启动的 headless chrome，
+    父进程退出后被 reparent 到 PID 1）如果没人 wait()，就会永久留成 <defunct>。
+    本进程自身用 subprocess 拉起的子进程由 subprocess 模块回收，这里不碰；
+    只对「状态为 Z、ppid 为 1、且已存在超过 60 秒」的进程做 waitpid，
+    与 subprocess.run 的回收竞争窗口为零。
+    """
+    while True:
+        time.sleep(30)
+        try:
+            with open("/proc/uptime") as u:
+                uptime = float(u.read().split()[0])
+            hz = os.sysconf("SC_CLK_TCK") or 100
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    with open("/proc/%s/stat" % name, "rb") as f:
+                        raw = f.read()
+                    rp = raw.rfind(b")")
+                    if rp < 0:
+                        continue
+                    fields = raw[rp + 2:].split()
+                    if len(fields) < 20:
+                        continue
+                    if fields[0] != b"Z":
+                        continue
+                    if int(fields[1]) != 1:
+                        continue
+                    age = uptime - int(fields[19]) / hz
+                    if age < 60:
+                        continue
+                    os.waitpid(int(name), os.WNOHANG)
+                except (FileNotFoundError, ProcessLookupError,
+                        ChildProcessError, ValueError, PermissionError):
+                    pass
+        except Exception:
+            pass
+
+
 def main():
     _rotate_runlog()
     if not os.path.exists(SCHED):
@@ -2988,6 +3030,7 @@ def main():
     threading.Thread(target=runs_loop, daemon=True).start()
     threading.Thread(target=collector_loop, daemon=True).start()
     threading.Thread(target=notify_loop, daemon=True).start()
+    threading.Thread(target=zombie_reaper_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
     srv.timeout = 30          # 慢连接（slowloris）超时断开
